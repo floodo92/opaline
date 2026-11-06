@@ -289,6 +289,8 @@ juce::AudioProcessorEditor* OpalineAudioProcessor::createEditor()
 void OpalineAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     auto state = apvts.copyState();
+    state.setProperty ("editorWidth",  getStoredEditorWidth(),  nullptr);
+    state.setProperty ("editorHeight", getStoredEditorHeight(), nullptr);
     if (hasMeasuredFlag)
     {
         const auto& p = chain.getLearnProfile();
@@ -313,6 +315,11 @@ void OpalineAudioProcessor::setStateInformation (const void* data, int size)
     auto tree = juce::ValueTree::readFromData (data, (size_t) size);
     if (tree.isValid())
     {
+        const int ew = (int) tree.getProperty ("editorWidth", 0);
+        const int eh = (int) tree.getProperty ("editorHeight", 0);
+        if (ew > 0 && eh > 0)
+            setStoredEditorSize (ew, eh);
+
         apvts.replaceState (tree);
         if (tree.getProperty ("measured", false))
         {

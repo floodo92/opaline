@@ -308,7 +308,15 @@ OpalineAudioProcessorEditor::OpalineAudioProcessorEditor (OpalineAudioProcessor&
     if (auto* c = getConstrainer())
         c->setFixedAspectRatio ((double) canvasW / (double) canvasH);
 
-    setSize (canvasW, canvasH);
+    int initW = proc.getStoredEditorWidth();
+    int initH = proc.getStoredEditorHeight();
+    if (initW <= canvasW / 2 || initH <= canvasH / 2)
+    {
+        initW = canvasW;
+        initH = canvasH;
+        proc.setStoredEditorSize (initW, initH);
+    }
+    setSize (initW, initH);
     startTimerHz (15);
 
     /* El footer muestra datos reales desde el primer frame, sin esperar al
@@ -320,10 +328,18 @@ OpalineAudioProcessorEditor::OpalineAudioProcessorEditor (OpalineAudioProcessor&
     updateGateVisibility();
 }
 
-OpalineAudioProcessorEditor::~OpalineAudioProcessorEditor() = default;
+OpalineAudioProcessorEditor::~OpalineAudioProcessorEditor()
+{
+    proc.setStoredEditorSize (getWidth(), getHeight());
+    stopTimer();
+}
 
 void OpalineAudioProcessorEditor::timerCallback()
 {
+    if (getWidth()  != proc.getStoredEditorWidth() ||
+        getHeight() != proc.getStoredEditorHeight())
+        proc.setStoredEditorSize (getWidth(), getHeight());
+
     const bool measuringNow = proc.isMeasuring();
 
     /* Gate: revela el panel en cuanto el audio confirma el perfil; mantiene

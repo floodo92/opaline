@@ -4,6 +4,7 @@
 #include "DSP/LearnEngine.h"
 #include "DSP/GainMatcher.h"
 #include "InstallPing.h"
+#include "UI/Brand.h"
 
 /* ============================================================
    OPALINE — polisher vocal de lujo (serie free).
@@ -24,6 +25,11 @@ public:
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
+
+    /* Tamaño persistente del editor (sobrevive a hide/show y a guardar/abrir). */
+    int  getStoredEditorWidth()  const { return editorW; }
+    int  getStoredEditorHeight() const { return editorH; }
+    void setStoredEditorSize (int w, int h) { editorW = w; editorH = h; }
     const juce::String getName() const override { return "Opaline"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
@@ -102,6 +108,10 @@ private:
        es el valor persistente entre prepareToPlay. */
     juce::LinearSmoothedValue<float> trimIn { 1.0f };
     float trimTargetDb = 0.0f;
+
+    /* Tamaño persistente del editor. */
+    int editorW { floodo::brand::canvasW };
+    int editorH { floodo::brand::canvasH };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OpalineAudioProcessor)
 };

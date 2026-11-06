@@ -116,6 +116,7 @@ target_compile_definitions(Opaline
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
         JUCE_DISPLAY_SPLASH_SCREEN=0
+        JUCE_DISABLE_COREGRAPHICS_FONT_SMOOTHING=1
 )
 
 target_link_libraries(Opaline
