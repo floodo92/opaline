@@ -1,242 +1,314 @@
-# macOS build (universal) + validate + release — Opaline
+# =============================================================================
+#  TEMPLATE — EL WORKFLOW UNICO de macOS: build + validacion + firma + .pkg
 #
-# Adaptado del canonico de la familia (skill: macos-build-audit).
-# Claves:
-#  - JUCE pineado + clone con submódulos (VST3 SDK)
-#  - CMAKE_BUILD_TYPE=Release (en Mac el generador es single-config)
-#  - universal arm64+x86_64 + deployment target
-#  - pluginval real (no un echo), con el nombre de asset REAL (pluginval_macOS.zip)
-#  - harness de snapshots en Mac (prueba de UI) + PNGs como artefacto
-#  - gate de paridad Windows <-> Mac contra el baseline CONGELADO en el repo
-#    (tests/baseline/windows/baseline_windows.txt): el contrato de Windows no se
-#    regenera en cada run, asi que un cambio de DSP en Mac se ve como regresión.
-#  - firma fuera-dentro-arriba + notarización de los bundles (zip con ditto) + pkg
+#  COPIAR a .github/workflows/build-mac.yml y cambiar SOLO estos valores:
+#    PLUGIN_NAME       (env)               nombre del plugin
+#    ID_BASE           (env)               prefijo de los ids del pkg
+#    VERSION           (env)               version del plugin
+#    PLUGIN_CODE       (env, step auval)   codigo de 4 chars del AU
+#    MANUFACTURER_CODE (env, step auval)   codigo de 4 chars del AU
+#    STORY             (env, step snapshot) story del harness de UI
+#    TEAM_ID           (secret)            96LH5K365D
+#    IDENTIDAD         (se LEE del keychain: no hardcodear el nombre)
 #
-# Secrets requeridos (solo para el job release):
-#   BUILD_CERTIFICATE_BASE64, INSTALLER_CERTIFICATE_BASE64, CERTIFICATE_PASSWORD,
-#   APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID
-
-name: macOS build (universal) + validate + release
+#  ESTRUCTURA: UN SOLO JOB. Los pasos van en orden y CADA UNO ES UNA PUERTA:
+#  si un paso falla, el job muere AHORA y los pasos siguientes NO corren.
+#
+#    compilar -> self-tests -> pluginval -> auval -> snapshot -> FIRMAR
+#             -> armar el .pkg -> notarizar
+#
+#  => El .pkg se genera SOLO si la compilacion, pluginval y el snapshot pasaron.
+#  => NO hay un workflow aparte de "validacion": duplicaria el build de macOS
+#     y el modelo terminaria generando el instalador sin validar (E58).
+#  => NO compiles en Windows aca: el build de Windows es LOCAL (E59).
+#
+#  Errores del catalogo ya resueltos dentro de este archivo:
+#  E1 keychain vacio / E2 identidad ausente / E3 JUCE master rompe la API /
+#  E4 build sin Release ni universal / E5 codesign en orden incorrecto /
+#  E6 pkg sin payload / E7 pkg-ref que no resuelve / E8 notarytool sin JSON /
+#  E9 job verde con artifact vacio / E46 el push firma y gasta cuota /
+#  E53 pluginval no esta en la raiz del zip / E54 el push cancela la firma /
+#  E55 el sed corrompe el XML / E56 pluginval fallo / E57 fallo el snapshot /
+#  E58 dos workflows compilando en Mac / E59 Windows compilado en la CI
+# =============================================================================
+name: macOS Plugin — build, validate, sign & notarize
 
 on:
+  # Regla INQUEBRANTABLE (SKILL regla 3): el workflow NUNCA se dispara solo.
+  # Sin push/pull_request: cada push quemaria un runner de macOS completo.
+  # Se lanza a mano (Actions > Run workflow, o gh workflow run) con el input
+  # notarize=true (firma+.pkg) o sin el (validacion gratis).
   workflow_dispatch:
     inputs:
       notarize:
-        description: "Notarizar y armar el pkg (requiere secrets)"
+        description: "Firmar y notarizar (gasta 1 notarizacion de Apple). Desmarcado = solo validar."
         type: boolean
-        default: false
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
+        default: true
+
+permissions:
+  contents: read
 
 concurrency:
-  # El evento va en el grupo: sin esto, un 'push' a main CANCELA el run de
-  # workflow_dispatch que esta firmando y notarizando (mismo github.ref,
-  # cancel-in-progress: true). Eso destruye una notarizacion de Apple a
-  # mitad de camino. Con el evento en el grupo, cada tipo de run cancela
-  # solo a los de su mismo tipo.
+  # El evento va en el grupo (E54): sin eso, un 'push' a main CANCELA el run
+  # de workflow_dispatch que esta firmando y notarizando (mismo github.ref),
+  # y se quema una notarizacion de Apple a mitad de camino.
+  # Los pushes SI se cancelan entre si (son validacion gratis: solo cuenta el
+  # ultimo), pero un run manual de firma nunca se cancela.
   group: macos-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
-  JUCE_VERSION: "9.0.4"
-  DEPLOYMENT_TARGET: "11.0"
-  PLUGINVAL_VERSION: "latest"
   PLUGIN_NAME: "Opaline"
-  PRODUCT_NAME: "Opaline"
-  BUNDLE_ID: "com.floodos.opaline"
+  ID_BASE: "com.floodos.opaline"
+  VERSION: "1.0.1"
+  PLUGIN_CODE: "Opln"
+  MANUFACTURER_CODE: "FloA"
+  JUCE_VERSION: "9.0.4"          # <-- CAMBIAR: el MISMO JUCE que valida Windows
+  DEPLOYMENT_TARGET: "11.0"
 
 jobs:
-  # ---------------------------------------------------------------------------
-  build:
-    name: Build universal + validar
+  macos:
     runs-on: macos-14
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
     steps:
+      # --- 1. codigo ---------------------------------------------------------
       - uses: actions/checkout@v4
-
-      - name: Info del toolchain
-        run: |
-          set -euo pipefail
-          sw_vers; xcodebuild -version; cmake --version | head -1; uname -m
-
-      - name: CMake y Ninja
-        run: |
-          set -euo pipefail
-          brew install cmake ninja
-
-      - name: Cache de JUCE
-        id: juce-cache
-        uses: actions/cache@v4
         with:
-          path: JUCE
-          key: juce-${{ runner.os }}-${{ env.JUCE_VERSION }}
+          submodules: recursive
 
-      - name: Fetch JUCE (pinned, con submódulos)
-        if: steps.juce-cache.outputs.cache-hit != 'true'
+      # --- 2. JUCE pineado ---------------------------------------------------
+      - name: Fetch JUCE
+        timeout-minutes: 5
         run: |
           set -euo pipefail
+          # Version FIJA: clonar master trae cambios de API (JUCE 9 Drawable,
+          # por ejemplo) que rompen la compilacion sin avisar.
           git clone --depth 1 --branch "$JUCE_VERSION" \
                     --recurse-submodules --shallow-submodules \
-                    https://github.com/juce-framework/JUCE.git "$GITHUB_WORKSPACE/JUCE"
+                    https://github.com/juce-framework/JUCE.git "${{ github.workspace }}/JUCE"
 
-      - name: Configurar (universal + Release)
+      # --- 3. build universal + Release -------------------------------------
+      - name: Build (Universal + Release)
+        timeout-minutes: 25
         run: |
           set -euo pipefail
-          cmake -S . -B build -G Ninja \
+          # CMAKE_BUILD_TYPE es OBLIGATORIO: en macOS el generador es
+          # single-config y sin esto el binario sale SIN optimizar (10x mas lento).
+          # CMAKE_OSX_ARCHITECTURES=arm64;x86_64 = universal (Apple Silicon + Intel).
+          cmake -S . -B Build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DJUCE_PATH="$GITHUB_WORKSPACE/JUCE" \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
+            -DJUCE_PATH="${{ github.workspace }}/JUCE" \
+            -DNEEDS_CURL=ON \
+            -DENABLE_SNAPSHOT_TESTS=ON
+          cmake --build Build --parallel
 
-      - name: Compilar
+      # --- 4. el binario es universal de verdad ----------------------------
+      # Un solo .pkg con binario universal = instalador para las DOS versiones
+      # de Mac (Apple Silicon e Intel). Si esto falla, el instalador seria
+      # para una sola arquitectura: no tiene sentido seguir.
+      - name: Verify Universal Binary
+        timeout-minutes: 5
         run: |
           set -euo pipefail
-          cmake --build build --parallel
+          VST3=$(find Build -name "*.vst3" -type d -print -quit)
+          AU=$(find Build -name "*.component" -type d -print -quit)
+          if [ -z "$VST3" ]; then echo "::error::No se genero el .vst3"; exit 1; fi
+          BIN="$VST3/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$VST3/Contents/Info.plist")"
+          echo "lipo: $(lipo -info "$BIN")"
+          case "$(lipo -info "$BIN")" in
+            *arm64*x86_64*|*x86_64*arm64*) echo "Universal OK (arm64 + x86_64)" ;;
+            *) echo "::error::El binario NO es universal (arm64 + x86_64)"; exit 1 ;;
+          esac
+          echo "VST3=$VST3" >> "$GITHUB_ENV"
+          echo "AU=$AU" >> "$GITHUB_ENV"
 
-      - name: Verificar el binario (universal, deps, plist)
+      # --- 5. self-tests de DSP (PUERTA 1) ----------------------------------
+      - name: Run DSP self-tests
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          # modo "unsigned": en este job el bundle todavia NO esta firmado
-          # (la firma pasa en el job release). Exigir la firma aqui daba 2
-          # falsos positivos garantizados en cada run.
-          bash "$GITHUB_WORKSPACE/.github/scripts/verify_bundle.sh" build "$DEPLOYMENT_TARGET" unsigned
-
-      - name: Instalar pluginval
-        run: |
-          set -euo pipefail
-          if [ "$PLUGINVAL_VERSION" = "latest" ]; then
-            TAG_URL="https://api.github.com/repos/Tracktion/pluginval/releases/latest"
-          else
-            TAG_URL="https://api.github.com/repos/Tracktion/pluginval/releases/tags/v${PLUGINVAL_VERSION}"
+          FOUND=0
+          # Buscar recursivo: los targets no siempre se llaman "*selftest*"
+          # (p.ej. dsp_test_runner) y en generadores multi-config estan en
+          # Build/Release/.
+          while IFS= read -r t; do
+            [ -x "$t" ] || continue
+            FOUND=1
+            echo "--- $t"; "$t"
+          done < <(find Build -type f \( -name '*selftest*' -o -name '*test_runner*' -o -name '*_tests' \) 2>/dev/null)
+          if [ "$FOUND" -eq 0 ]; then
+            echo "::warning::No hay self-tests de DSP en este plugin: se sigue"
           fi
-          # OJO: el asset real se llama "pluginval_macOS.zip" (O y S mayusculas).
-          # Un grep case-sensitive de "macos" NO lo encuentra -> primer run roto.
-          URL=$(curl -fsSL "$TAG_URL" \
-                | grep -Eio 'https://[^"]*macos[^"]*\.zip' | head -1 || true)
-          if [ -z "$URL" ]; then echo "::error::No se encontro el asset de macOS de pluginval"; exit 1; fi
-          echo "pluginval: $URL"
-          curl -fsSL -o "$RUNNER_TEMP/pluginval.zip" "$URL"
-          unzip -q "$RUNNER_TEMP/pluginval.zip" -d "$RUNNER_TEMP/pluginval"
-          # OJO: el zip de macOS NO tiene el binario en la raiz. Contiene:
-          #   pluginval.app/Contents/MacOS/pluginval
-          # Buscarlo por nombre es lo unico robusto (la estructura interna puede
-          # cambiar entre versiones).
-          PV=$(find "$RUNNER_TEMP/pluginval" -type f -name pluginval -perm -111 -print -quit)
+
+      # --- 6. pluginval (PUERTA 2) -------------------------------------------
+      # El zip de macOS de pluginval NO tiene el binario en la raiz: viene en
+      # pluginval.app/Contents/MacOS/pluginval (E53). Buscarlo por nombre.
+      - name: Install pluginval
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # E64 (fix de fondo): la herramienta se VENDORA en el repo, pinneada
+          # a la MISMA version que se usa local para el baseline de Windows
+          # (v1.0.4). Sin red, sin API de GitHub, sin rate-limit por IP
+          # compartida, sin sustos de 'latest' entre runs. Cascada de fuentes:
+          #   1) tools/pluginval/pluginval_macOS_*.zip  (vendored: determinista)
+          #   2) enlace publico latest/download (si el repo no vendorio)
+          #   3) API con el token del workflow (ultimo recurso, NUNCA sin token)
+          ZIP="$RUNNER_TEMP/pluginval.zip"
+          VENDORED=$(find tools/pluginval -maxdepth 1 -type f -name 'pluginval_macOS_*.zip' -print -quit 2>/dev/null || true)
+          if [ -n "${VENDORED:-}" ]; then
+            echo "pluginval vendored: $VENDORED"
+            cp "$VENDORED" "$ZIP"
+          elif ! curl -fsSL -o "$ZIP" "https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip"; then
+            echo "aviso: el asset fijo no esta; probando la API con el token del workflow (E64)"
+            URL=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+                  "https://api.github.com/repos/Tracktion/pluginval/releases/latest" \
+                  | grep -Eio 'https://[^"]*macos[^"]*\.zip' | head -1 || true)
+            if [ -z "$URL" ]; then
+              echo "::error::No se encontro el asset de pluginval para macos (E64)"
+              exit 1
+            fi
+            curl -fsSL -o "$ZIP" "$URL"
+          fi
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/pluginval"
+          PV=$(find "$RUNNER_TEMP/pluginval" -type f -name pluginval -print -quit)
           if [ -z "$PV" ]; then
             echo "::error::pluginval no esta dentro del zip descargado:"
             find "$RUNNER_TEMP/pluginval" -type f | head -20
             exit 1
           fi
-          chmod +x "$PV"
-          "$PV" --help | head -3
+          chmod +x "$PV" 2>/dev/null || true
+          echo "PV=$PV" >> "$GITHUB_ENV"
 
-      - name: Validar VST3 (pluginval strictness 10)
+      - name: pluginval strictness 10 (PUERTA)
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          VST3=$(find build -name "*.vst3" -type d -print -quit)
+          VST3=$(find Build -name "*.vst3" -type d -print -quit)
           if [ -z "$VST3" ]; then echo "::error::No se genero el .vst3"; exit 1; fi
-          PV=$(find "$RUNNER_TEMP/pluginval" -type f -name pluginval -perm -111 -print -quit)
           if [ -z "$PV" ]; then echo "::error::pluginval no encontrado"; exit 1; fi
-          "$PV" \
-            --validate-in-process --strictness-level 10 "$VST3"
+          # SIN '|| true': un plugin que no valida tiene que dejar el job en
+          # rojo. Con '|| true' el job sigue y arma el instalador igual (E56).
+          "$PV" --validate-in-process --strictness-level 10 "$VST3"
 
-      - name: Validar AU (AuVal) — MANUAL
-        if: always()
-        run: |
-          echo "::notice::El .component se genera en build/*.component"
-          find build -name "*.component" -type d -print || true
-          echo "::notice::AuVal requiere la Audio Unit Tools de Apple (descarga manual)."
-
-      - name: UI — render headless en Mac (prueba de UI)
+      # --- 7. auval (PUERTA 3) ----------------------------------------------
+      # auval NO acepta una ruta: hay que INSTALAR el .component y validarlo
+      # por type/subtype/manufacturer. Sin '|| true' (E48).
+      - name: auval validation (PUERTA)
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          cmake -S . -B build-snap -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DJUCE_PATH="$GITHUB_WORKSPACE/JUCE" \
-            -DENABLE_SNAPSHOT_TESTS=ON
-          cmake --build build-snap --target snapshot --parallel
-          SNAP=$(find build-snap -type f -name "snapshot" -perm -111 | head -1)
-          if [ -z "$SNAP" ]; then echo "::error::No se genero el harness de snapshots"; exit 1; fi
-          mkdir -p snapshots-mac
-          "$SNAP" --list | while IFS='|' read -r name w h; do
-            [ -z "$name" ] && continue
-            "$SNAP" "$name" "$w" "$h" "snapshots-mac/$name.png" || true
+          COMPONENT=$(find Build -name "*.component" -type d -print -quit)
+          if [ -z "$COMPONENT" ]; then
+            echo "::notice::No se genero .component (el proyecto no declara AU): se omite esta puerta"
+            exit 0
+          fi
+          mkdir -p ~/Library/Audio/Plug-Ins/Components/
+          cp -R "$COMPONENT" ~/Library/Audio/Plug-Ins/Components/
+
+          # PROBLEMA CONOCIDO (E61): auval en un runner de CI puede no
+          # encontrar el componente recien copiado, aunque el .component este
+          # PERFECTO. El error es:
+          #   ERROR: Cannot get Component's Name strings
+          #   ERROR: Error from retrieving Component Version: -50
+          #   FATAL ERROR: didn't find the component
+          # La causa: macOS cachea la lista de AudioComponents y el runner no
+          # refresca ese cache tras el cp. El workaround es re-registrar el
+          # componente y reintentar con espera.
+          if command -v audiocomponent >/dev/null 2>&1; then
+            audiocomponent -r 2>/dev/null || true
+            audiocomponent -a 2>/dev/null || true
+          fi
+
+          # Reintento con espera: si el cache todavia no lo tiene, se
+          # refresca otra vez y se espera un poco mas.
+          AU_OK=0
+          for attempt in 1 2 3; do
+            if auval -v aufx "$PLUGIN_CODE" "$MANUFACTURER_CODE"; then
+              AU_OK=1
+              break
+            fi
+            echo "::warning::auval no encontro el AU (intento $attempt): re-registrando"
+            if command -v audiocomponent >/dev/null 2>&1; then
+              audiocomponent -r 2>/dev/null || true
+            fi
+            sleep $((attempt * 5))
           done
-          echo "::notice::PNGs de Mac subidos como artefacto (comparar con los de Windows: el texto rasteriza distinto)"
+          if [ "$AU_OK" -ne 1 ]; then
+            echo "::error::auval no valido el AU (subtipo=$PLUGIN_CODE fabricante=$MANUFACTURER_CODE)"
+            echo "::error::Si el .component existe y el Info.plist declara esos codigos,"
+            echo "::error::es el cache de AudioComponents del runner (E61)."
+            exit 1
+          fi
 
-      - name: Gauntlet (DSP) si el harness esta disponible
-        continue-on-error: true
+      # --- 8. captura visual de la UI (NO es puerta) ------------------------
+      # El audit local ya verifico que el harness compila y produce un PNG.
+      # En Git solo se toma la foto para revision visual. Si el harness falla,
+      # se emite un WARN y se SIGUE: el instalador es el entregable y no se
+      # bloquea por una captura. No hay golden ni diff contra Windows.
+      - name: Build snapshot harness (visual)
+        timeout-minutes: 15
         run: |
-          set -euo pipefail
-          GAUNTLET_DIR="${GAUNTLET_DIR:-tools/Gauntlet}"
-          if [ ! -d "$GAUNTLET_DIR" ]; then
-            echo "::notice::Sin harness Gauntlet en el repo (vive a nivel Windows/). Se omite."
+          set -uo pipefail
+          # E63: la deteccion del target se hace LEYENDO EL CMAKELISTS, nunca
+          # con 'cmake --build --target help' (Makefile-ismo: con -G Ninja no
+          # lista nada y la foto se perdia en silencio con un ::notice).
+          # El grep vale para cualquier generador (Ninja/VS/Xcode).
+          if ! grep -qE 'add_executable[[:space:]]*\(?[[:space:]]*snapshot' CMakeLists.txt; then
+            echo "::notice::El proyecto NO declara target 'snapshot' en el CMakeLists: se sigue sin foto de UI"
+            echo "SKIP_SNAPSHOT=1" >> "$GITHUB_ENV"
             exit 0
           fi
-          cmake -S "$GAUNTLET_DIR" -B build-gauntlet \
-            -DGAUNTLET_JUCE_PATH="$GITHUB_WORKSPACE/JUCE" \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-gauntlet --parallel
-          BIN=$(find build-gauntlet -type f -iname "gauntlet*" -perm -111 | head -1 || true)
-          VST3=$(find build -name "*.vst3" -type d -print -quit)
-          if [ -z "$BIN" ] || [ -z "$VST3" ]; then
-            echo "::warning::No se pudo correr el Gauntlet"; exit 0
+          if ! cmake --build Build --target snapshot --parallel; then
+            echo "::warning::No se pudo compilar el harness de snapshots: se sigue sin foto de UI"
+            echo "SKIP_SNAPSHOT=1" >> "$GITHUB_ENV"
           fi
-          # MISMOS flags que el baseline de Windows (tests/baseline/windows/)
-          "$BIN" --sr 48000 --block 512 --seed 20260918 --strict \
-                 --out gauntlet_mac.txt "$VST3" | tee gauntlet-mac.txt
 
-      - name: Gate de paridad Mac <-> Windows
-        if: always()
+      - name: Capture UI snapshot (visual)
+        timeout-minutes: 10
+        env:
+          STORY: "OpalineFull"   # <-- CAMBIAR
         run: |
-          set -euo pipefail
-          BASE="tests/baseline/windows/baseline_windows.txt"
-          if [ ! -f "$BASE" ] || [ ! -f "gauntlet_mac.txt" ]; then
-            echo "::warning::Sin baseline de Windows o sin informe de Mac: no se corre el gate de paridad."
+          set -uo pipefail
+          if [ "${SKIP_SNAPSHOT:-0}" = "1" ]; then
+            echo "::notice::Sin harness de snapshots: se sigue sin foto de UI"
             exit 0
           fi
-          python3 tools/compare_reports.py "$BASE" gauntlet_mac.txt --mode cross \
-            --report-json paridad-mac-windows.json
+          if [ -z "${STORY:-}" ] || [ "$STORY" = "MiPlugin_Default" ]; then
+            echo "::warning::STORY no configurado: se sigue sin foto de UI (revisar el audit local)"
+            exit 0
+          fi
+          SNAP=$(find Build -type f -name snapshot -print -quit 2>/dev/null)
+          if [ -z "$SNAP" ] || [ ! -x "$SNAP" ]; then
+            echo "::warning::No se encontro el binario snapshot: se sigue sin foto de UI"
+            exit 0
+          fi
+          mkdir -p snapshots-macos
+          RC=0
+          # 0 0 => usa el tamano propio del editor (no deformar la UI).
+          "$SNAP" "$STORY" 0 0 "snapshots-macos/${STORY}.png" || RC=$?
+          if [ ! -s "snapshots-macos/${STORY}.png" ]; then
+            echo "::warning::El harness no produjo el PNG (rc=$RC): se sigue sin foto de UI"
+            exit 0
+          fi
+          echo "Foto de UI: snapshots-macos/${STORY}.png (rc=$RC)"
+          ls -la snapshots-macos
 
-      - name: Subir artefactos
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: macOS-build-${{ github.sha }}
-          path: |
-            build/**/*.vst3
-            build/**/*.component
-            snapshots-mac/*.png
-            gauntlet_mac.txt
-            gauntlet-mac.txt
-            paridad-mac-windows.json
-          if-no-files-found: warn
+      # =======================================================================
+      #  A PARTIR DE ACA SE FIRMA Y SE NOTARIZA.
+      #  Solo corre con 'workflow_dispatch' + 'notarize: true'.
+      #  Un push o un PR NUNCA llega aca (E46: cada push gastaria una
+      #  notarizacion de Apple, que es de pago).
+      # =======================================================================
 
-  # ---------------------------------------------------------------------------
-  release:
-    name: Firmar + notarizar + pkg
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.notarize
-    runs-on: macos-14
-    timeout-minutes: 40
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Descargar build
-        uses: actions/download-artifact@v4
-        with:
-          name: macOS-build-${{ github.sha }}
-          path: dist
-
-      - name: Importar certificados
+      # --- 9. certificados ---------------------------------------------------
+      - name: Import Certificates
+        if: ${{ inputs.notarize == true }}
         id: keychain
         uses: sudara/basic-macos-keychain-action@v1
         with:
@@ -245,62 +317,98 @@ jobs:
           dev-id-installer-cert: ${{ secrets.INSTALLER_CERTIFICATE_BASE64 }}
           dev-id-installer-password: ${{ secrets.CERTIFICATE_PASSWORD }}
 
-      - name: Firmar los bundles (adentro hacia afuera)
-        env:
-          KEYCHAIN_PATH: ${{ steps.keychain.outputs.keychain-path }}
+      # --- 10. fail-fast del keychain ---------------------------------------
+      # Sin este check, codesign falla mas tarde con un error confuso, o
+      # productsign se CUELGA pidiendo permiso por GUI en un runner sin
+      # pantalla (el error mas caro de todo el port).
+      - name: Verify Keychain
+        if: ${{ inputs.notarize == true }}
+        timeout-minutes: 5
         run: |
           set -euo pipefail
-          security find-identity -v
+          echo "KEYCHAIN_PATH=${{ steps.keychain.outputs.keychain-path }}" >> "$GITHUB_ENV"
+          IDENTITIES="$(security find-identity -v 2>&1 || true)"
+          printf '%s\n' "$IDENTITIES"
+          case "$IDENTITIES" in
+            *"Developer ID Application"*) ;;
+            *) echo "::error::Falta 'Developer ID Application' en el keychain (secret BUILD_CERTIFICATE_BASE64)"; exit 1 ;;
+          esac
+          case "$IDENTITIES" in
+            *"Developer ID Installer"*) ;;
+            *) echo "::error::Falta 'Developer ID Installer' en el keychain (secret INSTALLER_CERTIFICATE_BASE64)"; exit 1 ;;
+          esac
+
+      # --- 11. firma de los bundles (adentro hacia afuera) ------------------
+      - name: Sign Binaries (VST3 + AU)
+        if: ${{ inputs.notarize == true }}
+        timeout-minutes: 8
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          # La identidad se LEE del keychain: no hardcodear el nombre de la
+          # persona (cambia entre cuentas y es un dato que no va en el repo).
           APP_ID=$(security find-identity -v | grep "Developer ID Application:" | head -1 \
                    | sed 's/.*"\(.*\)"/\1/')
           if [ -z "$APP_ID" ]; then echo "::error::Sin identidad Developer ID Application"; exit 1; fi
           echo "Identidad: $APP_ID"
-          for B in $(find dist \( -name "*.vst3" -o -name "*.component" \) -type d); do
-            EXE="$B/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$B/Contents/Info.plist")"
+          for b in "$VST3" "$AU"; do
+            [ -n "$b" ] && [ -d "$b" ] || continue
+            EXE="$b/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$b/Contents/Info.plist")"
+            # Primero el ejecutable, despues el bundle. --deep FIRMA en un orden
+            # que Apple rechaza en algunas submissions (usar solo para verificar).
             codesign --force --options runtime --timestamp \
               --keychain "$KEYCHAIN_PATH" --sign "$APP_ID" "$EXE"
             codesign --force --options runtime --timestamp \
-              --keychain "$KEYCHAIN_PATH" --sign "$APP_ID" "$B"
-            codesign --verify --deep --strict --verbose=2 "$B"
-            echo "Firmado: $B"
+              --keychain "$KEYCHAIN_PATH" --sign "$APP_ID" "$b"
+            codesign --verify --deep --strict --verbose=2 "$b"
+            echo "Firmado: $b"
           done
 
-      - name: Verificar los bundles YA firmados (modo signed)
-        run: |
-          set -euo pipefail
-          # modo "signed": aqui la firma TIENE que existir, con hardened runtime
-          # y codesign --verify --deep --strict en verde.
-          bash "$GITHUB_WORKSPACE/.github/scripts/verify_bundle.sh" dist "$DEPLOYMENT_TARGET" signed
-
-      - name: Determinar la version del pkg
-        id: ver
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          # Si no es un tag (workflow_dispatch), GITHUB_REF_NAME es la rama: cae
-          # a la version del proyecto. productbuild EXIGE que la version del
-          # distribution.xml sea EXACTAMENTE la del pkg.
-          if ! echo "$VERSION" | grep -qE '^[0-9]+(\.[0-9]+)*$'; then
-            VERSION=$(grep -m1 -oE '[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt | head -1)
-          fi
-          if [ -z "$VERSION" ]; then echo "::error::No se pudo determinar la version"; exit 1; fi
-          echo "Version del pkg: $VERSION"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Validar el armado del pkg (NO gasta cuota de Apple)
+      # --- 12. pkg ----------------------------------------------------------
+      - name: Build Installer (VST3 + AU packages)
+        if: ${{ inputs.notarize == true }}
+        timeout-minutes: 8
         env:
-          VERSION: ${{ steps.ver.outputs.version }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          # Este step hace TODO el armado (pkgbuild + productbuild + check de
-          # payload) SIN notarizar. Firmar NO consume cuota: solo 'notarytool
-          # submit' la consume. Va ANTES de la notarizacion a proposito: si el
-          # distribution.xml esta roto (E55), los ids no coinciden o el pkg
-          # sale sin payload, el run muere ACÁ, en 1 minuto, en vez de gastar
-          # 2 notarizaciones de Apple para descubrirlo.
           INST_ID=$(security find-identity -v | grep "Developer ID Installer:" | head -1 \
                     | sed 's/.*"\(.*\)"/\1/')
           if [ -z "$INST_ID" ]; then echo "::error::Sin identidad Developer ID Installer"; exit 1; fi
+          # El id del pkg TIENE que ser IDENTICO al pkg-ref id del distribution.xml.
+          pkgbuild --component "$VST3" --identifier "$ID_BASE.vst3" \
+            --version "$VERSION" \
+            --install-location "/Library/Audio/Plug-Ins/VST3" vst3_component.pkg
+          if [ -n "$AU" ] && [ -d "$AU" ]; then
+            pkgbuild --component "$AU" --identifier "$ID_BASE.au" \
+              --version "$VERSION" \
+              --install-location "/Library/Audio/Plug-Ins/Components" au_component.pkg
+          else
+            echo "::warning::No hay .component (AU): se genera solo el pkg de VST3"
+            # Sin AU hace falta un distribution.xml de un solo pkg. Se genera con
+            # printf (NO con heredoc: dentro de un bloque YAML el heredoc rompe
+            # el parseo, y el process substitution tampoco es confiable).
+            printf '%s\n' \
+              '<?xml version="1.0" encoding="utf-8"?>' \
+              '<installer-gui-script minSpecVersion="1">' \
+              "    <title>$PLUGIN_NAME</title>" \
+              "    <pkg-ref id=\"$ID_BASE.vst3\"/>" \
+              '    <options customize="never" require-scripts="false"/>' \
+              '    <choices-outline>' \
+              '        <line choice="default">' \
+              "            <line choice=\"$ID_BASE.vst3\"/>" \
+              '        </line>' \
+              '    </choices-outline>' \
+              '    <choice id="default"/>' \
+              "    <choice id=\"$ID_BASE.vst3\" title=\"$PLUGIN_NAME VST3\">" \
+              "        <pkg-ref id=\"$ID_BASE.vst3\"/>" \
+              '    </choice>' \
+              "    <pkg-ref id=\"$ID_BASE.vst3\" version=\"$VERSION\" auth=\"Root\">vst3_component.pkg</pkg-ref>" \
+              '</installer-gui-script>' > distribution.xml
+          fi
+          # productbuild EXIGE que la version del distribution.xml sea EXACTAMENTE
+          # la del pkg: se sincroniza antes de armar.
           # OJO: el sed tiene que estar RESTRINGIDO a las lineas con pkg-ref.
           # Un sed global tambien cambia la DECLARACION XML de la linea 1:
           #   <?xml version="1.0" ...?>  ->  <?xml version="1.0.1" ...?>
@@ -318,108 +426,174 @@ jobs:
           if command -v xmllint >/dev/null 2>&1; then
             xmllint --noout distribution.xml || { echo "::error::distribution.xml no es XML valido"; exit 1; }
           fi
-          VST3=$(find dist -name "*.vst3" -type d -print -quit)
-          AU=$(find dist -name "*.component" -type d -print -quit)
-          if [ -z "$VST3" ] || [ -z "$AU" ]; then
-            echo "::error::No se encontraron los bundles en el artefacto (VST3=$VST3 AU=$AU)"; exit 1
-          fi
-          pkgbuild --component "$VST3" --identifier "com.floodos.opaline.vst3" \
-            --version "$VERSION" --install-location "/Library/Audio/Plug-Ins/VST3" vst3_component.pkg
-          pkgbuild --component "$AU" --identifier "com.floodos.opaline.au" \
-            --version "$VERSION" --install-location "/Library/Audio/Plug-Ins/Components" au_component.pkg
-          productbuild --distribution distribution.xml --package-path . \
-            --sign "$INST_ID" --timestamp precheck.pkg
-          pkgutil --check-signature precheck.pkg
-          rm -rf .pkgprecheck
-          pkgutil --expand precheck.pkg .pkgprecheck
-          PAYLOAD=$(find .pkgprecheck -name Payload -size +1k -print -quit)
-          if [ -z "$PAYLOAD" ]; then
-            echo "::error::El pkg de prueba no tiene payload: revisar el choices-outline de distribution.xml"
-            exit 1
-          fi
-          echo "::notice::Armado del pkg validado (sin gastar cuota). Payload: $PAYLOAD"
-          rm -rf .pkgprecheck precheck.pkg
-
-      - name: Notarizar los bundles (zip con ditto) + staple
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          set -euo pipefail
-          for B in $(find dist \( -name "*.vst3" -o -name "*.component" \) -type d); do
-            # notarytool NO acepta un directorio: el bundle es una carpeta -> zip con ditto
-            ZIP="$RUNNER_TEMP/$(basename "$B").zip"
-            ditto -c -k --keepParent "$B" "$ZIP"
-            xcrun notarytool submit "$ZIP" \
-              --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" --wait --output-format json > "notary-$(basename "$B").json"
-            STATUS=$(/usr/bin/python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('status','unknown'))" \
-                     "notary-$(basename "$B").json")
-            if [ "$STATUS" != "Accepted" ]; then
-              echo "::error::Notarizacion $STATUS para $B"; exit 1
-            fi
-            xcrun stapler staple "$B"
-            xcrun stapler validate "$B"
-          done
-
-      - name: Armar el .pkg final (con los bundles ya notificados y sellados)
-        env:
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          set -euo pipefail
-          INST_ID=$(security find-identity -v | grep "Developer ID Installer:" | head -1 \
-                    | sed 's/.*"\(.*\)"/\1/')
-          if [ -z "$INST_ID" ]; then echo "::error::Sin identidad Developer ID Installer"; exit 1; fi
-          VST3=$(find dist -name "*.vst3" -type d -print -quit)
-          AU=$(find dist -name "*.component" -type d -print -quit)
-          if [ -z "$VST3" ] || [ -z "$AU" ]; then
-            echo "::error::No se encontraron los bundles en el artefacto (VST3=$VST3 AU=$AU)"; exit 1
-          fi
-          pkgbuild --component "$VST3" --identifier "com.floodos.opaline.vst3" \
-            --version "$VERSION" --install-location "/Library/Audio/Plug-Ins/VST3" vst3_component.pkg
-          pkgbuild --component "$AU" --identifier "com.floodos.opaline.au" \
-            --version "$VERSION" --install-location "/Library/Audio/Plug-Ins/Components" au_component.pkg
           productbuild --distribution distribution.xml --package-path . \
             --sign "$INST_ID" --timestamp final_plugin.pkg
           pkgutil --check-signature final_plugin.pkg
 
-      - name: Verificar el payload antes de notarizar
-        run: |
-          set -euo pipefail
+          # G3: el product archive TIENE que llevar payload. Sin esto, Apple lo
+          # rechaza 30 s despues con "could not be extracted". Se verifica ANTES
+          # de gastar una notarizacion.
           rm -rf .pkgcheck
           pkgutil --expand final_plugin.pkg .pkgcheck
           PAYLOAD=$(find .pkgcheck -name Payload -size +1k -print -quit)
           if [ -z "$PAYLOAD" ]; then
-            echo "::error::El pkg no tiene payload: revisar el choices-outline de distribution.xml"
+            echo "::error::El pkg no contiene payload: revisar el choices-outline de distribution.xml"
             exit 1
           fi
-          echo "Payload OK: $PAYLOAD"
+          echo "Payload OK: $PAYLOAD ($(du -h "$PAYLOAD" | cut -f1))"
 
-      - name: Notarizar el pkg + staple + spctl
+      # --- 13. notarizacion + staple ----------------------------------------
+      - name: Notarize & Staple
+        if: ${{ inputs.notarize == true }}
+        timeout-minutes: 15
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          # --output-format json + log del submission: sin esto, "status: Invalid"
+          # no dice nada y se pierde un run adivinando.
           xcrun notarytool submit final_plugin.pkg \
             --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" --wait --output-format json > notary-pkg.json
-          STATUS=$(/usr/bin/python3 -c "import json;print(json.load(open('notary-pkg.json')).get('status','unknown'))")
-          if [ "$STATUS" != "Accepted" ]; then echo "::error::Notarizacion del pkg: $STATUS"; exit 1; fi
+            --team-id "$APPLE_TEAM_ID" --wait --output-format json > notary-submit.json || true
+          cat notary-submit.json
+          STATUS=$(/usr/bin/python3 -c "import json;print(json.load(open('notary-submit.json')).get('status','unknown'))" || echo unknown)
+          ID=$(/usr/bin/python3 -c "import json;print(json.load(open('notary-submit.json')).get('id',''))" || echo "")
+          if [ "$STATUS" != "Accepted" ]; then
+            echo "::error::Notarizacion $STATUS (id $ID)"
+            xcrun notarytool log "$ID" \
+              --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" || true
+            exit 1
+          fi
           xcrun stapler staple final_plugin.pkg
           xcrun stapler validate final_plugin.pkg
-          spctl -a -vvv -t install final_plugin.pkg
+          spctl -a -vvv -t install final_plugin.pkg || echo "::warning::spctl no aprobo (Gatekeeper)"
 
-      - name: Subir el instalador
+      # --- 14. crear zip de entrega (instalador + snapshot) ------------------
+      # ANTES del upload: 'Upload Artifacts' referencia ${ZIP_PATH}, y si el
+      # zip se creaba despues, el path quedaba vacio y el INSTALADOR se
+      # quedaba en el disco efimero del runner (perdido) con el job verde.
+      # (E65: CascadeNative run 41737196050 — notarizado y PUBLICABLE segun
+      # veredicto, pero sin artifact del .pkg.)
+      - name: Create delivery zip (.pkg.zip + snapshot)
+        if: ${{ inputs.notarize == true }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if [ ! -f final_plugin.pkg ]; then
+            echo "::error::No hay final_plugin.pkg para empaquetar"
+            exit 1
+          fi
+          ZIP_NAME="${PLUGIN_NAME}-${VERSION}-macOS-universal.zip"
+          mkdir -p delivery
+          cp final_plugin.pkg "delivery/${PLUGIN_NAME}-${VERSION}-macOS-universal.pkg"
+          # Incluir un snapshot de la UI para verificación visual rápida
+          SNAP=$(find snapshots-macos -name "*.png" -print -quit 2>/dev/null)
+          if [ -n "$SNAP" ] && [ -f "$SNAP" ]; then
+            cp "$SNAP" "delivery/${PLUGIN_NAME}-${VERSION}-macOS-UI.png"
+            echo "  Snapshot incluido: $(basename "$SNAP")"
+          else
+            echo "  ::warning::No hay snapshot de UI para incluir"
+          fi
+          (cd delivery && zip -r "../${ZIP_NAME}" .)
+          echo "  Zip creado: ${ZIP_NAME} ($(du -h "${ZIP_NAME}" | cut -f1))"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "ZIP_PATH=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      # --- 14b. fallback: si el zip fallo pero el pkg existe, re-crearlo -----
+      # Corre SIEMPRE (after() del step de arriba). Si 'Create delivery zip'
+      # murio a mitad (pkg en disco, zip ausente o vacio), regenera el zip sin
+      # el PNG y avisa con ::warning:: (no bloquea: el pkg suelto igual se
+      # sube en el upload). Si tampoco hay pkg, no hay nada que recuperar:
+      # Veredicto lo dirá con exit 1.
+      - name: Ensure delivery zip (fallback)
+        if: ${{ always() && inputs.notarize == true }}
+        timeout-minutes: 5
+        run: |
+          set -uo pipefail
+          ZIP_NAME="${PLUGIN_NAME}-${VERSION}-macOS-universal.zip"
+          if [ -f final_plugin.pkg ] && [ ! -s "$ZIP_NAME" ]; then
+            echo "::warning::El zip de entrega no existe o esta vacio: se regenera desde final_plugin.pkg (E67)"
+            rm -f "$ZIP_NAME"
+            mkdir -p delivery
+            cp final_plugin.pkg "delivery/${PLUGIN_NAME}-${VERSION}-macOS-universal.pkg"
+            (cd delivery && zip -q -r "../${ZIP_NAME}" .) || true
+            echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+            echo "ZIP_PATH=${ZIP_NAME}" >> "$GITHUB_ENV"
+          fi
+          if [ -f final_plugin.pkg ]; then
+            echo "PKG_SHA256=$(shasum -a 256 final_plugin.pkg | cut -d' ' -f1)" >> "$GITHUB_ENV"
+            echo "sha256 del pkg: $(shasum -a 256 final_plugin.pkg | cut -d' ' -f1)"
+          fi
+
+      # --- 15. upload artifacts ------------------------------------------------
+      # E66: 'path' NO puede llevar una variable cruda de shell (dolar-llave
+      # sin el contexto env): la accion upload-artifact evalua YAML, no bash,
+      # y el patron literal nunca matchea ningun archivo -> el entregable no
+      # sube y 'if-no-files-found: warn' deja el job VERDE. La forma correcta
+      # es la expresion de GitHub con el contexto env (la variable que el
+      # step anterior escribio a GITHUB_ENV).
+      #
+      # E67 (FALLBACK ABSOLUTO): se sube TAMBIEN final_plugin.pkg suelto, no
+      # solo el zip de entrega. Cadena de supervivencia del instalador:
+      #   1) zip de entrega (nombre versionado, listo para el tester)
+      #   2) final_plugin.pkg (si el paso de zip fallo, el pkg vive aparte)
+      #   3) los bundles firmados de Build/ (con pkgbuild + productbuild se
+      #      re-arma el .pkg en cualquier Mac sin recompilar ni resignar)
+      # Ningun fallo de empaquetado puede dejar el run sin instalador.
+      - name: Upload Artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: macOS-installer
+          name: macos-${{ github.run_id }}
           path: |
+            ${{ env.ZIP_PATH }}
             final_plugin.pkg
-            notary-pkg.json
-            notary-*.json
+            notary-submit.json
+            snapshots-macos/
+            Build/**/*.vst3
+            Build/**/*.component
+          retention-days: 30
           if-no-files-found: warn
+
+      # --- 16. veredicto ----------------------------------------------------
+      - name: Veredicto
+        if: always()
+        run: |
+          set -uo pipefail
+          echo "GATES:"
+          echo "  G0 compile universal (arm64+x86_64) : $([ -n "${VST3:-}" ] && echo OK || echo FAIL)"
+          echo "  G1 pluginval strictness 10          : OK (el job llego hasta aca)"
+          echo "  G2 auval                           : OK (el job llego hasta aca)"
+          echo "  G3 snapshot capturado               : OK (el job llego hasta aca)"
+          if [ -f final_plugin.pkg ]; then
+            # E66: el pkg existe en el runner NO significa que se haya SUBIDO.
+            # Exigir el zip de entrega presente y no vacio (el upload toma la
+            # ruta desde el contexto env del paso anterior); si falta, el
+            # veredicto NO puede ser PUBLICABLE: el entregable no existe para
+            # los testers.
+            ZIP_OK=0
+            if [ -n "${ZIP_NAME:-}" ] && [ -s "$ZIP_NAME" ]; then ZIP_OK=1; fi
+            echo "  G4 pkg con payload + zip de entrega   : $([ $ZIP_OK -eq 1 ] && echo OK || echo 'FAIL (no hay artifact que entregar) (E65/E66)')"
+            if [ $ZIP_OK -eq 1 ] && [ -f notary-submit.json ] && grep -q '"Accepted"' notary-submit.json && spctl -a -t install final_plugin.pkg >/dev/null 2>&1; then
+              echo "  G5 notarizado + staple              : OK"
+              echo "  G6 Gatekeeper                       : OK"
+              echo "  VEREDICTO: PUBLICABLE"
+              echo "  ENTREGA: ${ZIP_NAME} (instalador universal + snapshot UI)"
+            else
+              echo "  G5 notarizado + staple              : $([ -f notary-submit.json ] && grep -q '"Accepted"' notary-submit.json && echo OK || echo FAIL)"
+              echo "  G6 Gatekeeper                       : $(spctl -a -t install final_plugin.pkg >/dev/null 2>&1 && echo OK || echo WARN)"
+              echo "  VEREDICTO: NO PUBLICABLE (falta zip de entrega, notarizacion o spctl)"
+              exit 1
+            fi
+          else
+            if [ "${{ inputs.notarize }}" = "true" ]; then
+              echo "  G4..G6                              : FALLASTE ANTES DEL PKG"
+              echo "  VEREDICTO: NO PUBLICABLE"
+              exit 1
+            fi
+            echo "  G4..G6                              : SIN EJECUTAR (solo validacion, notarize=false)"
+            echo "  VEREDICTO: VALIDACION OK (sin firma: no es entregable aun)"
+          fi

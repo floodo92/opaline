@@ -137,7 +137,7 @@ target_link_libraries(Opaline
 #    cmake -B Build_Snapshot -G Ninja -DENABLE_SNAPSHOT_TESTS=ON
 #  El target renderiza el editor real a PNG sin host ni ventana.
 # ==============================================================================
-option(ENABLE_SNAPSHOT_TESTS "Build the component snapshot harness" OFF)
+option(ENABLE_SNAPSHOT_TESTS "Build the component snapshot harness" ON)
 
 if(ENABLE_SNAPSHOT_TESTS)
     add_executable(snapshot
