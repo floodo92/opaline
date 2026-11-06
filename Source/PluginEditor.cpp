@@ -75,6 +75,7 @@ OpalineAudioProcessorEditor::Frame::Frame (OpalineAudioProcessorEditor& owner)
     measureBtn.setLookAndFeel (laf.get());
     measureBtn.setButtonText ("MEASURE");
     measureBtn.setClickingTogglesState (true);
+    measureBtn.setTriggeredOnMouseDown (true);   /* trackpad robusto en macOS */
     measureBtn.onClick = [this] { ed.measurePressed(); };
 
     /* Bypass */
@@ -83,6 +84,7 @@ OpalineAudioProcessorEditor::Frame::Frame (OpalineAudioProcessorEditor& owner)
     bypassBtn.setLookAndFeel (laf.get());
     bypassBtn.setButtonText ("BYPASS");
     bypassBtn.setClickingTogglesState (true);
+    bypassBtn.setTriggeredOnMouseDown (true);   /* trackpad robusto en macOS */
     bypassAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>
         (ed.proc.apvts, "bypass", bypassBtn);
 
@@ -481,12 +483,14 @@ OpalineAudioProcessorEditor::GateOverlay::GateOverlay (OpalineAudioProcessorEdit
     measureGateBtn.setLookAndFeel (laf.get());
     measureGateBtn.setButtonText ("MEASURE");
     measureGateBtn.setClickingTogglesState (true);
+    measureGateBtn.setTriggeredOnMouseDown (true);
     measureGateBtn.onClick = [this] { ed.measurePressed(); };
 
     addAndMakeVisible (skipGateBtn);
     skipGateBtn.setComponentID ("skip");
     skipGateBtn.setLookAndFeel (laf.get());
     skipGateBtn.setButtonText ("CONTINUE WITHOUT CALIBRATION");
+    skipGateBtn.setTriggeredOnMouseDown (true);
     skipGateBtn.setVisible (false);   // solo tras un intento fallido (escape con dignidad)
     skipGateBtn.onClick = [this]
     {
