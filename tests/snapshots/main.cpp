@@ -13,6 +13,7 @@
 //   - runDispatchLoopUntil(16) lets ctor-scheduled layout/timers settle.
 
 #include "SnapshotApi.h"
+#include "UpdateChecker.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -83,6 +84,45 @@ int main (int argc, char** argv)
     {
         ::snap::printList();
         return 0;
+    }
+
+    /* Chequeo determinista del comparador de versiones (sin red). */
+    if (argc >= 2 && std::string (argv[1]) == "--update-logic")
+    {
+        struct Case { const char* a; const char* b; int want; };
+        const Case cases[] = {
+            { "1.3.0",  "1.4.0",  -1 },
+            { "1.4.0",  "1.3.0",   1 },
+            { "1.4.0",  "1.4.0",   0 },
+            { "1.10.0", "1.9.9",   1 },
+            { "2.0.0",  "1.10.0",  1 },
+            { "1.4.10", "1.5.0",  -1 },
+            { "v1.4.1", "1.4.0",   1 },
+            { "1.4",    "1.4.0",   0 },
+        };
+
+        int failures = 0;
+        for (const auto& c : cases)
+        {
+            const int got = floodo::update::compareVersions (c.a, c.b);
+            if (got != c.want)
+            {
+                std::cerr << "compareVersions(" << c.a << ", " << c.b
+                          << ") = " << got << ", se esperaba " << c.want << "\n";
+                ++failures;
+            }
+        }
+
+        const auto v = floodo::update::currentVersion();
+        if (v.isEmpty() || v.startsWithChar ('v'))
+        {
+            std::cerr << "currentVersion() invalida: '" << v << "'\n";
+            ++failures;
+        }
+
+        std::cout << "update-logic: " << (failures == 0 ? "OK" : "FAIL")
+                  << " (version " << v << ")\n";
+        return failures == 0 ? 0 : 1;
     }
 
     if (argc < 5)

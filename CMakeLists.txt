@@ -100,6 +100,8 @@ target_sources(Opaline
         Source/PluginProcessor.cpp
         Source/PluginEditor.cpp
         Source/InstallPing.cpp
+        Source/AppSettings.cpp
+        Source/UpdateChecker.cpp
         Source/UI/BrandFonts.cpp
         Source/UI/Knob.cpp
         Source/UI/LedMeter.cpp
@@ -117,6 +119,9 @@ target_compile_definitions(Opaline
         JUCE_VST3_CAN_REPLACE_VST2=0
         JUCE_DISPLAY_SPLASH_SCREEN=0
         JUCE_DISABLE_COREGRAPHICS_FONT_SMOOTHING=1
+        # Version del build para el chequeo de actualizaciones: una sola
+        # fuente (PROJECT_VERSION), nunca duplicada a mano.
+        FLOODO_PLUGIN_VERSION="${PROJECT_VERSION}"
 )
 
 target_link_libraries(Opaline
@@ -158,12 +163,15 @@ if(ENABLE_SNAPSHOT_TESTS)
         # JucePlugin_* que define JUCE para los plugins. Source/InstallPing.cpp
         # usa JucePlugin_VersionString: se define aqui con la version del proyecto.
         JucePlugin_VersionString="${PROJECT_VERSION}"
+        FLOODO_PLUGIN_VERSION="${PROJECT_VERSION}"
     )
 
     target_sources(snapshot PRIVATE
         Source/PluginProcessor.cpp
         Source/PluginEditor.cpp
         Source/InstallPing.cpp
+        Source/AppSettings.cpp
+        Source/UpdateChecker.cpp
         Source/UI/BrandFonts.cpp
         Source/UI/Knob.cpp
         Source/UI/LedMeter.cpp

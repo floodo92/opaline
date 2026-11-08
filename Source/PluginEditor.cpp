@@ -88,6 +88,10 @@ OpalineAudioProcessorEditor::Frame::Frame (OpalineAudioProcessorEditor& owner)
     bypassAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>
         (ed.proc.apvts, "bypass", bypassBtn);
 
+    /* Settings (engranaje): badge de update + acceso al panel. */
+    addAndMakeVisible (settingsBtn);
+    settingsBtn.onClick = [this] { ed.openSettings(); };
+
     /* Footer izquierda: dato real de sesión (lo llena el editor) */
     addAndMakeVisible (measureStatus);
     measureStatus.setInterceptsMouseClicks (false, false);
@@ -289,9 +293,11 @@ void OpalineAudioProcessorEditor::Frame::resized()
     bodyAirKnob.setBounds (76, 300, 72, 104);
     outputKnob.setBounds  (252, 300, 72, 104);
 
-    /* Header: ambos botones cierran exactos contra el borde del panel (x392) */
-    bypassBtn.setBounds  (262, 12, 62, 28);
-    measureBtn.setBounds (330, 12, 62, 28);
+    /* Header: los dos botones + el engranaje cierran contra el borde del panel
+       (x392). El engranaje es la utilidad de la esquina: 24x24 con icono. */
+    bypassBtn.setBounds   (226, 12, 62, 28);
+    measureBtn.setBounds  (294, 12, 62, 28);
+    settingsBtn.setBounds (362, 14, 24, 24);
 
     /* Footer izquierda: dato de sesión */
     measureStatus.setBounds (22, 432, 300, 10);
@@ -300,10 +306,11 @@ void OpalineAudioProcessorEditor::Frame::resized()
 /*============================================================================*/
 
 OpalineAudioProcessorEditor::OpalineAudioProcessorEditor (OpalineAudioProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), frame (*this), gate (*this)
+    : AudioProcessorEditor (&p), proc (p), frame (*this), gate (*this), settings (*this)
 {
     addAndMakeVisible (frame);
     addAndMakeVisible (gate);     // sobre el frame en z-order
+    addChildComponent (settings); // arriba de todo, oculto hasta abrir el gear
 
     setResizable (true, true);
     setResizeLimits (300, 320, canvasW * 2, canvasH * 2);
@@ -328,6 +335,23 @@ OpalineAudioProcessorEditor::OpalineAudioProcessorEditor (OpalineAudioProcessor&
     /* Gate: con calibración persistida (recall de sesión) el panel completo
        aparece al instante — el gate SOLO aplica al estado "nunca medido". */
     updateGateVisibility();
+
+    /* Chequeo de actualizaciones: cache primero (instantaneo, sin red) y luego
+       un intento en background que respeta el opt-out y la ventana de 24 h.
+       En el harness de snapshots NO se consulta nada: la UI dorada tiene que
+       ser determinista y sin red. */
+   #if ! defined (JUCE_SNAPSHOT_HARNESS)
+    applyUpdateResult (floodo::update::cached());
+
+    {
+        juce::Component::SafePointer<OpalineAudioProcessorEditor> safe (this);
+        updateChecker.check (false, [safe] (const floodo::update::Result& r)
+        {
+            if (safe != nullptr)
+                safe->applyUpdateResult (r);
+        });
+    }
+   #endif
 }
 
 OpalineAudioProcessorEditor::~OpalineAudioProcessorEditor()
@@ -579,6 +603,50 @@ void OpalineAudioProcessorEditor::updateGateVisibility()
     const bool show = ! proc.hasMeasured() && ! gateDismissed;
     gate.setVisible (show);
     frame.setVisible (! show);
+
+    /* El overlay de Settings no puede quedar abierto sobre el gate. */
+    if (show)
+        settings.setVisible (false);
+}
+
+void OpalineAudioProcessorEditor::openSettings()
+{
+    if (gate.isVisible())
+        return;
+
+    settings.refreshUpdate();
+    settings.setBounds (getLocalBounds());
+    settings.setVisible (true);
+    settings.toFront (true);
+}
+
+void OpalineAudioProcessorEditor::runManualCheck()
+{
+    settings.statusLine = "Checking for updates...";
+    settings.statusColour = Colour (textMid);
+    settings.repaint();
+
+    juce::Component::SafePointer<OpalineAudioProcessorEditor> safe (this);
+    updateChecker.check (true, [safe] (const floodo::update::Result& r)
+    {
+        if (safe != nullptr)
+            safe->applyUpdateResult (r);
+    });
+}
+
+void OpalineAudioProcessorEditor::applyUpdateResult (const floodo::update::Result& r)
+{
+    updateResult = r;
+
+    /* El badge respeta "Skip this version": una version ignorada sigue visible
+       en Settings pero no vuelve a marcar el engranaje. */
+    const bool badge = r.isAvailable()
+                    && ! floodo::update::UpdateChecker::isSkipped (r.latest);
+
+    frame.settingsBtn.updateAvailable = badge;
+    frame.settingsBtn.repaint();
+
+    settings.refreshUpdate();
 }
 
 void OpalineAudioProcessorEditor::paint (juce::Graphics& g)
@@ -604,9 +672,180 @@ void OpalineAudioProcessorEditor::resized()
     /* El gate cubre TODO el editor (layout proporcional propio, sin canvas
        fijo: responde a cualquier tamaño con el aspect lockeado). */
     gate.setBounds (r);
+    settings.setBounds (r);
 
     frame.setSize (canvasW, canvasH);
     frame.setTransform (juce::AffineTransform().scale (s));
     frame.setTopLeftPosition ((int) std::round (((float) r.getWidth() - canvasW * s) / 2.0f),
                                (int) std::round (((float) r.getHeight() - canvasH * s) / 2.0f));
+}
+
+/*============================================================================*/
+/* SettingsOverlay — Settings + chequeo de actualizaciones                    */
+
+OpalineAudioProcessorEditor::SettingsOverlay::SettingsOverlay (OpalineAudioProcessorEditor& owner)
+    : ed (owner)
+{
+    setOpaque (true);
+
+    /* Accion contextual: Check now / Retry / Download <version>. */
+    addAndMakeVisible (actionBtn);
+    actionBtn.setLookAndFeel (laf.get());
+    actionBtn.setTriggeredOnMouseDown (true);
+    actionBtn.onClick = [this]
+    {
+        const auto& r = ed.updateResult;
+
+        if (r.isAvailable())
+            floodo::update::UpdateChecker::openLink (r.downloadUrl.isNotEmpty()
+                                                        ? r.downloadUrl
+                                                        : r.notesUrl);
+        else
+            ed.runManualCheck();
+    };
+
+    /* "Skip this version" / "Show again". */
+    addAndMakeVisible (skipBtn);
+    skipBtn.setLookAndFeel (linkLaf.get());
+    skipBtn.setTriggeredOnMouseDown (true);
+    skipBtn.onClick = [this]
+    {
+        const auto& r = ed.updateResult;
+
+        if (floodo::update::UpdateChecker::isSkipped (r.latest))
+            floodo::update::UpdateChecker::skipVersion ({});
+        else
+            floodo::update::UpdateChecker::skipVersion (r.latest);
+
+        ed.applyUpdateResult (ed.updateResult);
+    };
+
+    addAndMakeVisible (autoSwitch);
+    autoSwitch.onClick = [this]
+    {
+        floodo::update::UpdateChecker::setAutoCheckEnabled (autoSwitch.getToggleState());
+    };
+
+    addAndMakeVisible (doneBtn);
+    doneBtn.setButtonText ("DONE");
+    doneBtn.setLookAndFeel (laf.get());
+    doneBtn.setTriggeredOnMouseDown (true);
+    doneBtn.onClick = [this] { setVisible (false); };
+}
+
+void OpalineAudioProcessorEditor::SettingsOverlay::resized()
+{
+    scale = juce::jmin ((float) getWidth()  / (float) canvasW,
+                        (float) getHeight() / (float) canvasH);
+    if (scale <= 0.0f)
+        scale = 1.0f;
+
+    actionBtn.setBounds  (design (48, 246, 150, 28));
+    skipBtn.setBounds    (design (206, 250, 146, 20));
+    autoSwitch.setBounds (design (48, 306, 32, 16));
+    doneBtn.setBounds    (design (268, 352, 84, 26));
+}
+
+void OpalineAudioProcessorEditor::SettingsOverlay::paint (juce::Graphics& g)
+{
+    g.fillAll (Colour (bg));
+
+    const auto card = design (30, 92, 340, 300).toFloat();
+
+    g.setColour (Colour (panel));
+    g.fillRoundedRectangle (card, rLg * scale);
+    g.setColour (lineFaint());
+    g.drawRoundedRectangle (card.reduced (0.5f), rLg * scale, 1.0f);
+
+    const auto put = [&g, this] (const juce::String& s, float x, float y,
+                                  float w, float h, const Type& type,
+                                  juce::Colour colour, juce::Justification just)
+    {
+        g.setFont (font (type));
+        g.setColour (colour);
+        g.drawText (s, design (x, y, w, h), just, false);
+    };
+
+    /* Titulo del panel */
+    put ("SETTINGS", 48, 110, 240, 16,
+         { FontId::Barlow, 13.0f * scale, 0.18f, false, true, 600 },
+         Colour (textHi), juce::Justification::centredLeft);
+
+    g.setColour (lineFaint());
+    g.fillRect (design (48, 136, 304, 1));
+
+    /* Producto + version del build (una sola fuente: CMake) */
+    put ("OPALINE", 48, 150, 160, 12,
+         { FontId::Barlow, 11.0f * scale, 0.16f, false, true, 500 },
+         Colour (textMid), juce::Justification::centredLeft);
+
+    put ("v" + floodo::update::currentVersion(), 200, 150, 152, 12,
+         { FontId::Mono, 10.0f * scale, 0.0f, false, false, 400 },
+         Colour (textDim), juce::Justification::centredRight);
+
+    /* Seccion de updates */
+    put ("UPDATES", 48, 176, 240, 12,
+         { FontId::Barlow, 9.0f * scale, 0.22f, false, true, 500 },
+         Colour (textDim), juce::Justification::centredLeft);
+
+    g.setFont (font ({ FontId::Inter, 10.5f * scale, 0.01f, false, false, 400 }));
+    g.setColour (statusColour);
+    g.drawFittedText (statusLine, design (48, 194, 304, 44),
+                      juce::Justification::topLeft, 2, 1.0f);
+
+    /* Ajustes */
+    g.setColour (lineFaint());
+    g.fillRect (design (48, 288, 304, 1));
+
+    put ("Check automatically (once a day)", 90, 306, 262, 16,
+         { FontId::Inter, 10.0f * scale, 0.0f, false, false, 400 },
+         Colour (autoSwitch.getToggleState() ? textMid : textDim),
+         juce::Justification::centredLeft);
+}
+
+void OpalineAudioProcessorEditor::SettingsOverlay::refreshUpdate()
+{
+    const auto& r = ed.updateResult;
+
+    autoSwitch.setToggleState (floodo::update::UpdateChecker::autoCheckEnabled(),
+                               juce::dontSendNotification);
+
+    if (r.isAvailable())
+    {
+        statusLine   = "Update available: " + r.latest;
+        statusColour = Colour (cWarn);
+
+        actionBtn.setButtonText (r.downloadUrl.isNotEmpty() ? "DOWNLOAD " + r.latest
+                                                            : "RELEASE NOTES");
+        skipBtn.setVisible (true);
+        skipBtn.setButtonText (floodo::update::UpdateChecker::isSkipped (r.latest)
+                                   ? "SHOW AGAIN" : "SKIP THIS VERSION");
+    }
+    else
+    {
+        skipBtn.setVisible (false);
+        actionBtn.setButtonText ("CHECK NOW");
+
+        switch (r.status)
+        {
+            case floodo::update::Result::Status::UpToDate:
+                statusLine   = "You are on the latest version.";
+                statusColour = Colour (cSafe);
+                break;
+
+            case floodo::update::Result::Status::Failed:
+                statusLine   = "Could not check: "
+                             + (r.error.isNotEmpty() ? r.error : juce::String ("unknown error"));
+                statusColour = Colour (cDanger);
+                actionBtn.setButtonText ("RETRY");
+                break;
+
+            default:
+                statusLine   = "Not checked yet.";
+                statusColour = Colour (textDim);
+                break;
+        }
+    }
+
+    repaint();
 }
