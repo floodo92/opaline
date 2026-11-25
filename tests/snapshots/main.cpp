@@ -14,6 +14,10 @@
 
 #include "SnapshotApi.h"
 #include "UpdateChecker.h"
+#include "UiqaComponentLayout.h"
+#include "UiqaProbe.h"
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -80,6 +84,146 @@ int main (int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI initialiser;
     juce::MessageManagerLock lock;
 
+    if (argc >= 2 && std::string (argv[1]) == "--uiprobe")
+    {
+        // Drives the real editor with the shared engine. The plugin only builds
+        // its own state (measured=true, like the stories) and hands it over.
+        juce::File map, out = juce::File::getCurrentWorkingDirectory()
+                                  .getChildFile ("uiprobe.json");
+
+        for (int i = 2; i < argc; ++i)
+        {
+            const std::string a (argv[i]);
+            if (a == "--out" && i + 1 < argc)
+                out = juce::File::getCurrentWorkingDirectory().getChildFile (argv[++i]);
+            else if (map == juce::File())
+                map = juce::File::getCurrentWorkingDirectory().getChildFile (argv[i]);
+        }
+
+        constexpr int canvasW = 400;
+        constexpr int canvasH = 460;
+
+        auto proc = std::make_unique<OpalineAudioProcessor>();
+
+        juce::ValueTree st ("OPALINE");
+        st.setProperty ("measured", true, nullptr);
+        for (auto& pid : { "shine", "bodyair", "output", "bypass" })
+            if (auto* p = proc->apvts.getParameter (pid))
+                st.setProperty (pid, p->getValue(), nullptr);
+
+        juce::MemoryBlock mb;
+        {
+            juce::MemoryOutputStream mo (mb, false);
+            st.writeToStream (mo);
+        }
+        proc->setStateInformation (mb.getData(), (int) mb.getSize());
+
+        std::unique_ptr<juce::Component> ed (proc->createEditor());
+        if (ed != nullptr)
+            ed->setSize (canvasW, canvasH);
+
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (16);
+        uiqa::ProbeHost host;
+        host.editor = ed.get();
+        host.apvts  = &proc->apvts;
+        host.canvasW = (float) canvasW;
+        host.canvasH = (float) canvasH;
+
+        return uiqa::runProbe (host, map, out);
+    }
+
+    if (argc >= 2 && std::string (argv[1]) == "--uilayout")
+    {
+        // Dumps the real component tree in design space. The judgement lives in
+        // uiqa (layout_check.py): here we only declare what the editor is.
+        juce::File out;
+        bool haveOut = false;
+
+        for (int i = 2; i < argc; ++i)
+        {
+            const std::string a (argv[i]);
+            if (a == "--out" && i + 1 < argc)
+            {
+                out = juce::File::getCurrentWorkingDirectory().getChildFile (argv[++i]);
+                haveOut = true;
+            }
+            else if (! haveOut)
+            {
+                out = juce::File::getCurrentWorkingDirectory().getChildFile (argv[i]);
+                haveOut = true;
+            }
+        }
+        if (! haveOut)
+            out = juce::File::getCurrentWorkingDirectory().getChildFile ("uilayout.json");
+
+        constexpr int canvasW = 400;
+        constexpr int canvasH = 460;
+
+        auto proc = std::make_unique<OpalineAudioProcessor>();
+
+        // Same state the stories use to reveal the real editor: without
+        // "measured" the calibration gate covers the UI.
+        juce::ValueTree st ("OPALINE");
+        st.setProperty ("measured", true, nullptr);
+        for (auto& pid : { "shine", "bodyair", "output", "bypass" })
+            if (auto* p = proc->apvts.getParameter (pid))
+                st.setProperty (pid, p->getValue(), nullptr);
+
+        juce::MemoryBlock mb;
+        {
+            juce::MemoryOutputStream mo (mb, false);
+            st.writeToStream (mo);
+        }
+        proc->setStateInformation (mb.getData(), (int) mb.getSize());
+
+        std::unique_ptr<juce::Component> ed (proc->createEditor());
+        if (ed != nullptr)
+            ed->setSize (canvasW, canvasH);
+
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (16);
+
+        std::vector<uiqa::LayoutItem> items;
+        if (ed != nullptr)
+        {
+            int counter = 0;
+            uiqa::collectTree (*ed, items, counter, 1.0f, 0.0f, 0.0f);
+        }
+
+        juce::var root (new juce::DynamicObject());
+        auto* r = root.getDynamicObject();
+        r->setProperty ("schema", "uiqa/layout@1");
+        r->setProperty ("tab", 0);
+
+        juce::var canvas (new juce::DynamicObject());
+        canvas.getDynamicObject()->setProperty ("w", canvasW);
+        canvas.getDynamicObject()->setProperty ("h", canvasH);
+        r->setProperty ("canvas", canvas);
+
+        juce::Array<juce::var> arr;
+        for (const auto& it : items)
+        {
+            juce::var o (new juce::DynamicObject());
+            auto* d = o.getDynamicObject();
+            d->setProperty ("id", it.id);
+            d->setProperty ("role", it.role);
+            d->setProperty ("circle", false);
+            d->setProperty ("x", it.bounds.getX());
+            d->setProperty ("y", it.bounds.getY());
+            d->setProperty ("w", it.bounds.getWidth());
+            d->setProperty ("h", it.bounds.getHeight());
+            arr.add (o);
+        }
+        r->setProperty ("items", arr);
+        r->setProperty ("readouts", juce::Array<juce::var>());
+
+        out.getParentDirectory().createDirectory();
+        out.replaceWithText (juce::JSON::toString (root, false));
+
+        std::printf ("uilayout: %d items -> %s\n",
+                     (int) items.size(), out.getFullPathName().toRawUTF8());
+        return 0;
+    }
+
     if (argc >= 2 && std::string (argv[1]) == "--list")
     {
         ::snap::printList();
@@ -131,7 +275,11 @@ int main (int argc, char** argv)
                      "  " << (argc > 0 ? argv[0] : "snapshot")
                   << " <name> <width> <height> <out.png>\n"
                      "  " << (argc > 0 ? argv[0] : "snapshot")
-                  << " --list\n\n"
+                  << " --list\n"
+                     "  " << (argc > 0 ? argv[0] : "snapshot")
+                  << " --uilayout <out.json>\n"
+                     "  " << (argc > 0 ? argv[0] : "snapshot")
+                  << " --uiprobe <controlmap.json> [--out <report.json>]\n\n"
                      "registered stories:\n";
         for (const auto& [k, s] : ::snap::registry())
             std::cerr << "  " << k

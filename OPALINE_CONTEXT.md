@@ -56,6 +56,13 @@ Gauntlet 15+1 WARN, pluginval 10 SUCCESS. Cambios de esta tarde SIN commit
 
 ## Decisiones resueltas
 - bias = 0,10 (carácter > suelo de aliasing; el warn de -59,9 dB se acepta).
+  **Por qué se acepta y no se baja el piso:** para llegar a ese número hay que
+  llevar Shine al máximo con material brillante hasta romper la vocal, y el
+  plugin no está pensado para eso. El caso extremo no es el uso esperado, y si
+  alguien quiere romper la voz, ese poquito de alias juega a favor. Lo que sí
+  hay que revisar es el uso normal: si a Shine moderado se escucha grano, ese es
+  el bug, no el extremo de la curva. **Verificado a mano:** 12 k y 15 k con Shine
+  en valores normales, sin alias audible.
 - BODY/AIR: lado aire subido a 2,0 dB; el usuario confirmó que el Learn y el
   Shine recomendado funcionan bien.
 - MEASURE no toca el Shine sin permiso: **SÍ lo configura** (59 % para la voz

@@ -43,17 +43,20 @@ OpalineAudioProcessorEditor::Frame::Frame (OpalineAudioProcessorEditor& owner)
 
     /* SHINE — el control que manda. 0..100. */
     setupKnob (shineKnob, 0.0, 100.0, 0.0);
+    shineKnob.setName ("shine");
     shineKnob.setTooltip ("Shine - master amount of the whole polish chain");
     shineAtt = std::make_unique<KnobAttachment> (ed.proc.apvts, "shine", shineKnob);
 
     /* BODY / AIR — bipolar centro 0 (la marca de cero importa). */
     setupKnob (bodyAirKnob, -100.0, 100.0, 0.0);
+    bodyAirKnob.setName ("bodyair");
     bodyAirKnob.setBipolar (true);
     bodyAirKnob.setTooltip ("Body / Air - tilt between low-mid warmth and 12k air");
     bodyAirAtt = std::make_unique<KnobAttachment> (ed.proc.apvts, "bodyair", bodyAirKnob);
 
     /* OUTPUT */
     setupKnob (outputKnob, 0.0, 100.0, 70.0);
+    outputKnob.setName ("output");
     outputKnob.setTooltip ("Output - final level trim");
     outputAtt = std::make_unique<KnobAttachment> (ed.proc.apvts, "output", outputKnob);
 
