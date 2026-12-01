@@ -212,6 +212,7 @@ REGISTER_COMPONENT_SIZED (OpalineFrameReady, []{
 
     constexpr double sr = 48000.0;
     constexpr int    bs = 512;
+    h->proc->setRateAndBufferSizeDetails (sr, bs);
     h->proc->prepareToPlay (sr, bs);
 
     {
@@ -320,6 +321,49 @@ REGISTER_COMPONENT_SIZED (OpalineUpdateBadge, []{
     r.latest  = "9.9.9";
     r.status  = floodo::update::Result::Status::Available;
     h->editor->applyUpdateResult (r);
+
+    {
+        juce::Image warm (juce::Image::ARGB, 400, 460, true);
+        for (int i = 0; i < 30; ++i)
+        {
+            juce::Graphics g (warm);
+            h->paintEntireComponent (g, false);
+        }
+    }
+
+    return h;
+}, 400, 460);
+// Settings en estado "al dia": es el que ilustra el manual (el usuario ya
+// tiene la version publicada). Determinista, sin red.
+REGISTER_COMPONENT_SIZED (OpalineSettingsCurrent, []{
+    auto h = std::make_unique<OpalineEditorHolder>();
+
+    h->proc = std::make_unique<OpalineAudioProcessor>();
+    juce::ValueTree st ("OPALINE");
+    st.setProperty ("measured", true, nullptr);
+    for (auto& pid : { "shine", "bodyair", "output", "bypass" })
+        if (auto* p = h->proc->apvts.getParameter (pid))
+            st.setProperty (pid, p->getValue(), nullptr);
+
+    juce::MemoryBlock mb;
+    {
+        juce::MemoryOutputStream mo (mb, false);
+        st.writeToStream (mo);
+    }
+    h->proc->setStateInformation (mb.getData(), (int) mb.getSize());
+
+    h->editor = std::unique_ptr<OpalineAudioProcessorEditor> (
+        static_cast<OpalineAudioProcessorEditor*> (h->proc->createEditor()));
+    h->addAndMakeVisible (h->editor.get());
+    h->editor->setSize (floodo::brand::canvasW, floodo::brand::canvasH);
+
+    floodo::update::Result r;
+    r.current = floodo::update::currentVersion();
+    r.latest  = floodo::update::currentVersion();
+    r.status  = floodo::update::Result::Status::UpToDate;
+    r.notesUrl = "https://floodo.com.ar/plugins/opaline.html";
+    h->editor->applyUpdateResult (r);
+    h->editor->openSettings();
 
     {
         juce::Image warm (juce::Image::ARGB, 400, 460, true);
