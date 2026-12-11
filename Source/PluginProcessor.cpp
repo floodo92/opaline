@@ -66,7 +66,10 @@ OpalineAudioProcessor::makeLayout()
 
 void OpalineAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
-    const int nch = juce::jmax (1, getTotalNumInputChannels());
+    // El bus de processBlock puede traer max(in,out) canales (auval 1->2):
+    // dimensionar con ese máximo evita el desajuste de Oversampling.
+    const int nch = juce::jmax (1, juce::jmax (getTotalNumInputChannels(),
+                                               getTotalNumOutputChannels()));
     chain.prepare (sampleRate, samplesPerBlock, nch);
     chain.setAmount (apvts.getRawParameterValue ("shine")->load() / 100.0f, true);
     chain.setBodyAir (apvts.getRawParameterValue ("bodyair")->load() / 100.0f);
@@ -136,6 +139,9 @@ void OpalineAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 {
     juce::ScopedNoDenormals noDenormals;
 
+    if (buffer.getNumChannels() <= 0 || buffer.getNumSamples() <= 0)
+        return;
+
     /* Canal real del bloque (ground-truth para el footer: MONO/STEREO según lo
        que entrega el host, no según el layout por defecto del plugin). */
     sessionChans.store (buffer.getNumChannels(), std::memory_order_relaxed);
@@ -149,6 +155,15 @@ void OpalineAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             if (! std::isfinite (d[i]))
                 d[i] = 0.0f;
     }
+
+    // Layouts con más salidas que entradas (1->2 en AU): los canales extra de
+    // salida no traen señal garantizada (juce_AudioProcessor.h:178-186).
+    // Duplicamos la entrada mono para no procesar basura del host ni dejar
+    // el canal derecho mudo (y así 1->2 suena igual que 1->1).
+    const int inCh = juce::jlimit (1, buffer.getNumChannels(),
+                                   getMainBusNumInputChannels());
+    for (int ch = inCh; ch < buffer.getNumChannels(); ++ch)
+        buffer.copyFrom (ch, 0, buffer, inCh - 1, 0, buffer.getNumSamples());
 
     const bool bypassed = apvts.getRawParameterValue ("bypass")->load() > 0.5f;
     const float amount  = apvts.getRawParameterValue ("shine")->load() / 100.0f;

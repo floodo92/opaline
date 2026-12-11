@@ -483,7 +483,11 @@ void VoiceChain::HarmonicExciter::process (juce::AudioBuffer<float>& b, float am
 
     /* Upsample todo el bloque a 2×; la saturación ahora genera armónicos que no
        se pliegan debajo de Nyquist (el "crispy pop" sin el gris del aliasing). */
-    juce::dsp::AudioBlock<const float> inBlock (b);
+    // El buffer del host puede traer más canales que nch (1->2, auval):
+    // el Oversampling solo tolera exactamente nch -> subset explícito.
+    jassert (b.getNumChannels() >= nch);
+    auto inBlock = juce::dsp::AudioBlock<const float> (b)
+                       .getSubsetChannelBlock (0, (size_t) nch);
     auto up = os->processSamplesUp (inBlock);
 
     const int n = (int) up.getNumSamples();
@@ -509,7 +513,8 @@ void VoiceChain::HarmonicExciter::process (juce::AudioBuffer<float>& b, float am
             d[i] = d[i] * (1.0f - mix) + sat * mix;
         }
     }
-    juce::dsp::AudioBlock<float> outBlock (b);
+    auto outBlock = juce::dsp::AudioBlock<float> (b)
+                        .getSubsetChannelBlock (0, (size_t) nch);
     os->processSamplesDown (outBlock);
 }
 
@@ -855,7 +860,10 @@ float VoiceChain::TapeStage::process (juce::AudioBuffer<float>& b, float amount)
     const float drive = 1.6f;   // 30 IPS: headroom alto, saturación sutil
     float grMax = 0.0f;
 
-    auto up = os->processSamplesUp (juce::dsp::AudioBlock<const float> (b));
+    // Igual que el exciter: el buffer del host puede traer más canales que nch.
+    jassert (b.getNumChannels() >= nch);
+    auto up = os->processSamplesUp (juce::dsp::AudioBlock<const float> (b)
+                                        .getSubsetChannelBlock (0, (size_t) nch));
     const int osN = (int) up.getNumSamples();
 
     for (int i = 0; i < osN; ++i)
@@ -883,6 +891,8 @@ float VoiceChain::TapeStage::process (juce::AudioBuffer<float>& b, float amount)
             up.setSample (1, i, dryR + (xr - dryR) * amount);
     }
 
-    { juce::dsp::AudioBlock<float> portBlock (b); os->processSamplesDown (portBlock); }
+    { auto portBlock = juce::dsp::AudioBlock<float> (b)
+                           .getSubsetChannelBlock (0, (size_t) nch);
+      os->processSamplesDown (portBlock); }
     return (float) juce::jlimit (0.0, 1.0, (double) grMax);
 }
