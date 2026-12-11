@@ -122,10 +122,32 @@ python tools/compare_reports.py \
 → RESULTADO: 0 FAIL, 0 DIFF
 ```
 
-Es decir: **el VST3 instalado hoy en Windows y el build con todos los fixes de este port son
-indistinguibles** para el Gauntlet: mismo audio, misma latencia (10 muestras), mismos parámetros
-(4), mismos bytes de estado (376), mismos layouts, 18 medidas de aliasing con el pico en el mismo
-bin (20099.9 Hz), 0 clics, CPU equivalente.
+Es decir: el build de Windows es indistinguible del baseline **una vez re-congelado** (ver §6.1): mismo audio, misma latencia (10 muestras), mismos parametros (4), mismos bytes de estado (**430**), mismos layouts, 18 medidas de aliasing con el pico en el mismo bin (20099.9 Hz), 0 clics y CPU equivalente. El baseline de 376 B era una foto del 1-nov, anterior a la persistencia del tamano del editor.
+
+### 6.1 Re-congelamiento del baseline (10-dic-2026)
+
+El contrato de `baseline_windows.txt` se habia generado el **1-nov 12:55**, antes del commit que lo
+versiono (`4b101f8`, 16:14) y desde un working tree distinto; no era reproducible byte a byte desde
+el codigo commiteado. Desde entonces el unico cambio en `getStateInformation` es `cdfd0db`:
+
+- `Source/PluginProcessor.cpp:292-293` (`getStateInformation`) escribe `editorWidth`/`editorHeight`.
+- `Source/PluginProcessor.cpp:318-321` (`setStateInformation`) los restaura con default `0`
+  (state viejo sin esas claves -> no toca el tamano del editor).
+
+Gauntlet con los mismos flags (`--sr 48000 --block 512 --seed 20260918 --strict`) sobre el build
+actual: `STATE_ROUNDTRIP 430 bytes` (antes 376), **roundtrip exacto y resiste estado basura**.
+El delta es intencional y acotado: dos enteros de clave fija que se sobreescriben en cada guardado
+(ValueTree no duplica claves; no crece entre save/load). `autoTrimDb` solo entra en el state cuando
+hay perfil de Learn, y el harness no mide, asi que no aporta a este delta.
+
+- `baseline_windows.txt`: re-congelado a **430 B** (binario `Build_Port` del 10-dic).
+- `baseline_windows_installed.txt`: queda como **foto historica del binario instalado el 1-nov**
+  (376 B); el VST3 instalado hoy tambien reporta 430 B.
+- `ALIASING_FLOOR` sigue en **-59.6 dB**: FAIL preexistente e identico, no es regresion.
+
+Verificacion: `compare_reports.py baseline_windows.txt gauntlet_postfix.txt --mode baseline` -> **0 FAIL, 0 DIFF**.
+
+Instalador macOS: `distribution.xml` usa `customize="always"` y dos `<choice start_selected="true">` (VST3 y AU); el usuario elige uno o ambos. Los `<pkg-ref>` no cambian y el payload sigue en cada componente de pkgbuild; si no hay AU el workflow genera su propio distribution.xml (`build-macos.yml:387-408`).
 
 ## 7. Los 3 WARN del barrido (aceptados)
 

@@ -1,14 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   distribution.xml de Opaline (instalador macOS).
-
-  Las DOS partes son obligatorias:
-    1. choices-outline / choice: sin esto productbuild arma un product archive
-       sin payload instalable y Apple lo rechaza con
-       "The contents of the package could not be extracted" +
-       "has no signed executables or bundles".
-    2. pkg-ref con id, version y auth="Root" apuntando al .pkg: el id tiene que
-       ser EXACTAMENTE el identificador usado en el pkgbuild del workflow.
+  El usuario elige instalar VST3, AU o ambos en la pantalla "Personalizar".
+  - customize="always" muestra la lista de componentes con checkboxes.
+  - Cada <choice start_selected="true"> viene tildado por defecto (VST3 + AU).
+  - Los id de <pkg-ref> DEBEN coincidir con los identifiers del pkgbuild del workflow.
 -->
 <installer-gui-script minSpecVersion="1">
     <title>Opaline</title>
@@ -16,20 +12,17 @@
     <pkg-ref id="com.floodos.opaline.vst3"/>
     <pkg-ref id="com.floodos.opaline.au"/>
 
-    <options customize="never" require-scripts="false"/>
+    <options customize="always" require-scripts="false"/>
 
     <choices-outline>
-        <line choice="default">
-            <line choice="com.floodos.opaline.vst3"/>
-            <line choice="com.floodos.opaline.au"/>
-        </line>
+        <line choice="com.floodos.opaline.vst3"/>
+        <line choice="com.floodos.opaline.au"/>
     </choices-outline>
 
-    <choice id="default"/>
-    <choice id="com.floodos.opaline.vst3" title="Opaline VST3">
+    <choice id="com.floodos.opaline.vst3" title="Opaline (VST3)" description="VST3 para Ableton Live, Bitwig, Cubase, Studio One, Reaper y demas DAWs." visible="true" start_selected="true">
         <pkg-ref id="com.floodos.opaline.vst3"/>
     </choice>
-    <choice id="com.floodos.opaline.au" title="Opaline AU">
+    <choice id="com.floodos.opaline.au" title="Opaline (Audio Unit)" description="AU para Logic Pro, GarageBand y MainStage." visible="true" start_selected="true">
         <pkg-ref id="com.floodos.opaline.au"/>
     </choice>
 
